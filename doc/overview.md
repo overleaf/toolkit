@@ -59,7 +59,7 @@ Your own configuration files will live in the `config/` directory. This director
 
 ### The `bin/` directory
 
-The `bin/` directory contains a collection of scripts, which will be your main interface to the toolkit system. We can start the Overleaf system with `bin/start`, we can check the logs with `bin/logs`, and we can back up our configuration with `bin/backup-config`
+The `bin/` directory contains a collection of scripts, which will be your main interface to the toolkit system. We can start the Overleaf system with `bin/start`, we can check the logs with `bin/logs`, we can back up our configuration with `bin/backup-config`, and we can share a redacted copy of our configuration with Overleaf Support with `bin/redacted-config`
 
 
 ### Documentation

@@ -1,0 +1,341 @@
+#! /usr/bin/env bash
+
+set -euo pipefail
+
+#### Detect Toolkit Project Root ####
+# if realpath is not available, create a semi-equivalent function
+command -v realpath >/dev/null 2>&1 || realpath() {
+  [[ $1 = /* ]] && echo "$1" || echo "$PWD/${1#./}"
+}
+SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+TOOLKIT_ROOT="$(realpath "$SCRIPT_DIR/..")"
+if [[ ! -d "$TOOLKIT_ROOT/bin" ]] || [[ ! -d "$TOOLKIT_ROOT/config" ]]; then
+  echo "ERROR: could not find root of overleaf-toolkit project (inferred project root as '$TOOLKIT_ROOT')"
+  exit 1
+fi
+
+source "$TOOLKIT_ROOT/lib/shared-functions.sh"
+
+function usage() {
+    echo "Usage: bin/redacted-config [OPTIONS]"
+    echo ""
+    echo "Create a copy of the toolkit configuration with known sensitive values"
+    echo "(passwords, secrets, tokens, private keys, ...) redacted, so it can be"
+    echo "shared with Overleaf Support."
+    echo ""
+    echo "TLS certificates and private keys are never copied. Only metadata about"
+    echo "them (subject, issuer, expiry, fingerprints) is included."
+    echo "Raw nginx configuration is excluded because it cannot be reliably redacted."
+    echo ""
+    echo "Options:"
+    echo "  -o {directory}  where to write the bundle (default: current directory)"
+    echo "  -d              write a directory instead of a .zip/.tar.gz archive"
+    echo "  -n              do not include the output of 'bin/docker-compose config'"
+    echo ""
+    echo "Examples:"
+    echo ""
+    echo "    bin/redacted-config"
+    echo ""
+    echo "    bin/redacted-config -o ~/"
+    echo ""
+    echo "    bin/redacted-config -d -o /tmp"
+    echo ""
+}
+
+STAGING_DIR=""
+OUTPUT_PATH=""
+
+function cleanup() {
+  local status=$?
+  if [[ -n "$STAGING_DIR" ]]; then
+    rm -rf "$STAGING_DIR"
+  fi
+  if [[ $status -ne 0 && -n "$OUTPUT_PATH" ]]; then
+    # never leave a partial bundle behind
+    rm -rf "$OUTPUT_PATH"
+  fi
+}
+
+# Print a path relative to the toolkit root when it lives inside it
+function display_path() {
+  local path=$1
+  if [[ "$path" == "$TOOLKIT_ROOT/"* ]]; then
+    echo "${path#"$TOOLKIT_ROOT/"}"
+  else
+    echo "$path"
+  fi
+}
+
+function resolve_path() {
+  local path=$1
+  if [[ "$path" == /* ]]; then
+    echo "$path"
+  else
+    echo "$TOOLKIT_ROOT/${path#./}"
+  fi
+}
+
+function read_rc_setting() {
+  local value
+  value=$(read_configuration "$1" 2>/dev/null || true)
+  if [[ -z "$value" ]]; then
+    value=$(grep -E "^$1=" "$TOOLKIT_ROOT/lib/default.rc" \
+      | sed -E "s/^$1=([\"']?)(.+)\1\$/\2/" || true)
+  fi
+  echo "$value"
+}
+
+INCLUDED_FILES=()
+
+function add_redacted_file() {
+  local source=$1
+  local target=$2
+  local format=text
+  case "$target" in
+    *.yml|*.yaml) format=yaml ;;
+  esac
+  mkdir -p "$(dirname "$BUNDLE_DIR/$target")"
+  redact_stream "$format" < "$source" > "$BUNDLE_DIR/$target"
+  INCLUDED_FILES+=("$target|$(display_path "$source")")
+}
+
+# sha256 of the DER-encoded public key read on stdin
+function public_key_hash() {
+  openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256 2>/dev/null | sed 's/^.*= *//'
+}
+
+function describe_cert_file() {
+  local file=$1
+  echo "== $(display_path "$file")"
+  if [[ ! -e "$file" ]]; then
+    echo "  file not found"
+    echo ""
+    return
+  fi
+  echo "  $(ls -ln "$file")"
+
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "  openssl not available, cannot inspect file"
+    echo ""
+    return
+  fi
+
+  local found=false
+
+  if grep -q -- "-----BEGIN .*PRIVATE KEY-----" "$file"; then
+    found=true
+    local public_key
+    if public_key=$(openssl pkey -in "$file" -passin pass: -pubout 2>/dev/null); then
+      echo "  private key:"
+      echo "$public_key" | openssl pkey -pubin -noout -text 2>/dev/null \
+        | grep -E "Public-Key|ASN1 OID|NIST CURVE" | sed 's/^/    /' || true
+      echo "    public key sha256: $(echo "$public_key" | public_key_hash)"
+    else
+      echo "  private key: could not be read (encrypted or invalid)"
+    fi
+  fi
+
+  if grep -q -- "-----BEGIN CERTIFICATE-----" "$file"; then
+    found=true
+    echo "  certificates in file: $(grep -c -- "-----BEGIN CERTIFICATE-----" "$file")"
+    echo "  first certificate:"
+    openssl x509 -in "$file" -noout -subject -issuer -startdate -enddate -fingerprint -sha256 2>/dev/null \
+      | sed 's/^/    /' || echo "    could not be read"
+    openssl x509 -in "$file" -noout -ext subjectAltName 2>/dev/null \
+      | sed 's/^/    /' || true
+    if openssl x509 -in "$file" -noout -checkend 0 >/dev/null 2>&1; then
+      echo "    expired: no"
+    else
+      echo "    expired: yes"
+    fi
+    echo "    public key sha256: $(openssl x509 -in "$file" -noout -pubkey 2>/dev/null | public_key_hash)"
+  fi
+
+  if [[ "$found" == "false" ]]; then
+    echo "  not a PEM certificate or private key"
+  fi
+  echo ""
+}
+
+function write_certs_info() {
+  local target="$BUNDLE_DIR/nginx/certs.txt"
+  local key_path cert_path files=() file seen
+  key_path=$(read_rc_setting TLS_PRIVATE_KEY_PATH)
+  cert_path=$(read_rc_setting TLS_CERTIFICATE_PATH)
+  [[ -n "$key_path" ]] && files+=("$(resolve_path "$key_path")")
+  [[ -n "$cert_path" ]] && files+=("$(resolve_path "$cert_path")")
+  if [[ -d "$TOOLKIT_ROOT/config/nginx/certs" ]]; then
+    while IFS= read -r file; do
+      seen=false
+      for existing in "${files[@]+"${files[@]}"}"; do
+        [[ "$existing" == "$file" ]] && seen=true
+      done
+      [[ "$seen" == "false" ]] && files+=("$file")
+    done < <(find "$TOOLKIT_ROOT/config/nginx/certs" -type f ! -name .DS_Store | sort)
+  fi
+
+  if [[ ${#files[@]} -eq 0 ]]; then
+    return
+  fi
+
+  mkdir -p "$BUNDLE_DIR/nginx"
+  {
+    echo "# TLS certificates and private keys are NOT included in this bundle."
+    echo "# This file only describes them."
+    echo ""
+    echo "TLS_PRIVATE_KEY_PATH=${key_path:-}"
+    echo "TLS_CERTIFICATE_PATH=${cert_path:-}"
+    if [[ -n "$key_path" && -n "$cert_path" ]] && command -v openssl >/dev/null 2>&1; then
+      local key_hash cert_hash
+      key_hash=$(openssl pkey -in "$(resolve_path "$key_path")" -passin pass: -pubout 2>/dev/null | public_key_hash || true)
+      cert_hash=$(openssl x509 -in "$(resolve_path "$cert_path")" -noout -pubkey 2>/dev/null | public_key_hash || true)
+      if [[ -z "$key_hash" || -z "$cert_hash" ]]; then
+        echo "private key matches certificate: unknown (could not read one of the files)"
+      elif [[ "$key_hash" == "$cert_hash" ]]; then
+        echo "private key matches certificate: yes"
+      else
+        echo "private key matches certificate: NO"
+      fi
+    fi
+    echo ""
+    for file in "${files[@]}"; do
+      describe_cert_file "$file"
+    done
+  } > "$target"
+  INCLUDED_FILES+=("nginx/certs.txt|(generated)")
+}
+
+function write_compose_config() {
+  local out="$STAGING_DIR/compose.out"
+  local err="$STAGING_DIR/compose.err"
+  # bin/docker-compose ends with exec, so run it in a subshell
+  if ( "$TOOLKIT_ROOT/bin/docker-compose" config ) > "$out" 2> "$err"; then
+    redact_stream yaml < "$out" > "$BUNDLE_DIR/docker-compose.config.yml"
+    INCLUDED_FILES+=("docker-compose.config.yml|bin/docker-compose config")
+  else
+    {
+      echo "'bin/docker-compose config' failed."
+      echo "Its output was excluded because diagnostic messages can contain secrets."
+      echo "Run 'bin/docker-compose config' locally to inspect the error."
+    } > "$BUNDLE_DIR/docker-compose.config.error.txt"
+    INCLUDED_FILES+=("docker-compose.config.error.txt|bin/docker-compose config (failed)")
+    echo "WARNING: 'bin/docker-compose config' failed, see docker-compose.config.error.txt in the bundle" >&2
+  fi
+}
+
+function write_report() {
+  local included excluded=() file rel entry target source count
+  {
+    echo "Overleaf Toolkit redacted configuration"
+    echo "Generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "Toolkit commit: $(git -C "$TOOLKIT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo ""
+    echo "Values that looked sensitive were replaced with [REDACTED]."
+    echo "Empty values were left as-is."
+    echo "Non-empty YAML flow collections were redacted in full."
+    echo "Raw nginx configuration was excluded because it cannot be reliably redacted."
+    echo ""
+    echo "Included files (number of redacted values):"
+    for entry in "${INCLUDED_FILES[@]+"${INCLUDED_FILES[@]}"}"; do
+      target=${entry%%|*}
+      source=${entry#*|}
+      count=$( (grep -o "\[REDACTED\]" "$BUNDLE_DIR/$target" || true) | wc -l | tr -d ' ')
+      echo "  $target  <-  $source  ($count)"
+    done
+    echo ""
+    echo "Files in config/ that were NOT included (names only):"
+    while IFS= read -r file; do
+      rel=$(display_path "$file")
+      included=false
+      for entry in "${INCLUDED_FILES[@]+"${INCLUDED_FILES[@]}"}"; do
+        [[ "${entry#*|}" == "$rel" ]] && included=true
+      done
+      [[ "$included" == "false" ]] && excluded+=("$rel")
+    done < <(find "$TOOLKIT_ROOT/config" -type f ! -name .DS_Store ! -name .gitkeep | sort)
+    if [[ ${#excluded[@]} -eq 0 ]]; then
+      echo "  (none)"
+    else
+      for file in "${excluded[@]}"; do
+        echo "  $file"
+      done
+    fi
+  } > "$BUNDLE_DIR/REDACTION_REPORT.txt"
+}
+
+# Last line of defence: refuse to produce a bundle containing PEM blocks
+function verify_bundle() {
+  if grep -rl -- "-----BEGIN " "$BUNDLE_DIR" >/dev/null 2>&1; then
+    echo "ERROR: redaction failed, the bundle still contains PEM data:" >&2
+    grep -rl -- "-----BEGIN " "$BUNDLE_DIR" | sed "s|^$BUNDLE_DIR/|  |" >&2
+    exit 1
+  fi
+}
+
+function __main__() {
+    if [[ "${1:-null}" == "help" ]] || [[ "${1:-null}" == "--help" ]]; then
+        usage && exit
+    fi
+
+    local output_dir="$PWD"
+    local mode=archive
+    local include_compose=true
+
+    while getopts "o:dn" opt
+    do
+        case $opt in
+            o ) output_dir="${OPTARG}" ;;
+            d ) mode=directory ;;
+            n ) include_compose=false ;;
+            \?) usage && exit 1 ;;
+        esac
+    done
+    shift $(( OPTIND -1 ))
+
+    if [[ ! -d "$output_dir" ]]; then
+      echo "ERROR: output directory '$output_dir' does not exist"
+      exit 1
+    fi
+    output_dir="$(cd "$output_dir" && pwd)"
+
+    trap cleanup EXIT
+    local name
+    name="overleaf-config-redacted-$(date +%Y.%m.%d-%H.%M.%S)"
+    STAGING_DIR="$(mktemp -d)"
+    BUNDLE_DIR="$STAGING_DIR/$name"
+    mkdir "$BUNDLE_DIR"
+
+    local file
+    for file in overleaf.rc variables.env version docker-compose.override.yml; do
+      if [[ -f "$TOOLKIT_ROOT/config/$file" ]]; then
+        add_redacted_file "$TOOLKIT_ROOT/config/$file" "$file"
+      fi
+    done
+
+    write_certs_info
+
+    if [[ "$include_compose" == "true" ]]; then
+      write_compose_config
+    fi
+
+    write_report
+    verify_bundle
+
+    if [[ "$mode" == "directory" ]]; then
+      OUTPUT_PATH="$output_dir/$name"
+      cp -R "$BUNDLE_DIR" "$OUTPUT_PATH"
+    elif command -v zip >/dev/null 2>&1; then
+      OUTPUT_PATH="$output_dir/$name.zip"
+      (cd "$STAGING_DIR" && zip -q -r "$OUTPUT_PATH" "$name")
+    else
+      OUTPUT_PATH="$output_dir/$name.tar.gz"
+      tar -czf "$OUTPUT_PATH" -C "$STAGING_DIR" "$name"
+    fi
+
+    echo "Redacted configuration written to: $OUTPUT_PATH"
+    echo ""
+    echo "Please review its contents before sharing it with Overleaf Support."
+    echo "See REDACTION_REPORT.txt in the bundle for a summary."
+}
+
+__main__ "$@"

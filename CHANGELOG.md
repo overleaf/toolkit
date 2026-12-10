@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-10
+### Added
+- New `bin/redacted-config` script, which creates a copy of the configuration with passwords, secrets and private keys redacted, so it can be shared with Overleaf Support. See [Sharing Your Configuration With Support](./doc/configuration.md#sharing-your-configuration-with-support).
+- `bin/backup-config` now warns that backups contain secrets.
+
 ## 2026-11-18
 ### Added
 - Updated default [`version`](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/version) to `6.3.4`.
