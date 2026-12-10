@@ -24,11 +24,35 @@ This script will not over-write any existing configuration files.
 ## Backing Up Your Configuration
 
 Use the `bin/backup-config` script to make a backup of your configuration files.
-For example: 
+For example:
 
 ```sh
 bin/backup-config -m zip ~/overleaf-config-backup.zip
 ```
+
+**IMPORTANT**: Note that the backup contains your passwords, secrets and private keys. **Do not share it**.
+
+
+## Sharing Your Configuration With Support
+
+Use the `bin/redacted-config` script to create a copy of your configuration that can be shared with Overleaf Support:
+
+```sh
+bin/redacted-config
+```
+
+This writes an `overleaf-config-redacted-<timestamp>.zip` file to the current directory, or a `.tar.gz` archive if `zip` is unavailable (use `-o` to choose another directory, or `-d` to write a directory instead of an archive). The bundle contains:
+
+- `overleaf.rc`, `variables.env`, `version` and `docker-compose.override.yml`, if present
+- `docker-compose.config.yml`, the output of `bin/docker-compose config` (skip it with `-n`). If the command fails, the bundle contains a failure notice instead; diagnostic output is excluded because it can contain secrets.
+- `nginx/certs.txt`, a description of the TLS certificates and private keys (subject, issuer, expiry, fingerprints and whether the key matches the certificate). The certificates and keys themselves are never copied.
+- `REDACTION_REPORT.txt`, a summary of what was included and redacted, and which files in `config/` were left out
+
+Values that look sensitive are replaced with `[REDACTED]`: settings whose name contains `PASS`, `SECRET`, `TOKEN`, `PRIVATE`, `CREDENTIAL`, `COOKIE`, `SIGNATURE`, `ACCESS_KEY`, `API_KEY` or `KEY`, PEM blocks, passwords in URLs (`scheme://user:password@host`) and long random-looking strings. Settings holding paths (ending in `_PATH`, `_FILE` or `_DIR`) and boolean values are kept, as are empty values.
+
+The redaction is based on known patterns, so please review the bundle before sending it.
+
+Nested values under sensitive YAML keys are redacted together. Non-empty YAML flow collections (`{...}` and `[...]`) are redacted in full, including non-sensitive entries, rather than trying to identify individual secrets within them. Raw nginx configuration is excluded because nginx directives can contain credentials that cannot be reliably identified by these patterns.
 
 
 ## The `overleaf.rc` File
@@ -36,7 +60,7 @@ bin/backup-config -m zip ~/overleaf-config-backup.zip
 The `config/overleaf.rc` file is the most important contains the most important "top level" configuration in the toolkit. It contains statements that set variables, in the format `VARIABLE_NAME=value`.
 
 
-See [The full specification](./overleaf-rc.md) for more details on the supported options. 
+See [The full specification](./overleaf-rc.md) for more details on the supported options.
 
 Note: we recommend that you re-create the docker containers after changing anything in `overleaf.rc` or `variables.env`, by running `bin/docker-compose down`, followed by `bin/up`
 
