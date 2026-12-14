@@ -583,9 +583,17 @@ function redact_stream() {
     function is_sensitive_key(key,    k) {
       k = toupper(key)
       if (k ~ /(_PATH|_PATHS|_FILE|_DIR|_ENABLED)$/) return 0
+      if (k ~ /_(USER|USERNAME)$/) return 1
       if (k ~ /PASS|SECRET|TOKEN|PRIVATE|CREDENTIAL|COOKIE|SIGNATURE|ACCESS_KEY|API_KEY/) return 1
       if (k ~ /(^|_)KEY(_|$)/ || k == "KEY") return 1
       return 0
+    }
+
+    # The quote character if s starts a quoted scalar that is not closed on this line
+    function open_quote(s,    q) {
+      q = substr(s, 1, 1)
+      if ((q == "\"" || q == "'\''") && closing_quote(s, q, 2) == 0) return q
+      return ""
     }
 
     function indent_of(s) {
@@ -607,6 +615,17 @@ function redact_stream() {
         }
       }
       return 0
+    }
+
+    # A { or [ only opens a YAML flow collection at the start of a value: at the
+    # start of the line, or after "key:", "- " or "? ", and after whitespace.
+    # Anywhere else it is plain text, e.g. ${OVERLEAF_DATA_PATH} or (uid={{username}}).
+    function starts_flow(s, i,    pre) {
+      if (i == 1) return 1
+      if (substr(s, i - 1, 1) !~ /[ \t]/) return 0
+      pre = substr(s, 1, i - 1)
+      sub(/[ \t]+$/, "", pre)
+      return pre == "" || pre ~ /(^|[ \t])[-?]$/ || pre ~ /:$/
     }
 
     # Mask whole flow collections rather than guessing at their nested keys.
@@ -639,7 +658,7 @@ function redact_stream() {
         if (c == "\"" || c == "'\''") {
           yaml_quote = c
           if (flow_depth == 0) out = out c
-        } else if (c == "{" || c == "[") {
+        } else if ((c == "{" || c == "[") && (flow_depth > 0 || starts_flow(s, i))) {
           if (flow_depth == 0) {
             empty = substr(s, i)
             if (match(empty, /^(\{[ \t]*\}|\[[ \t]*\])/)) {
@@ -683,15 +702,71 @@ function redact_stream() {
       return out rest
     }
 
-    # Mask the password in scheme://user:pass@host
-    function redact_url_credentials(s,    out, rest, m, scheme_end, colon) {
+    function is_ipv4(h) {
+      return h ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
+    }
+
+    # Mask dotted host names (not IP addresses, which have their own rule)
+    function redact_hostnames(s,    out, rest, h) {
       out = ""
       rest = s
-      while (match(rest, /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^ \t\/"'\''@]*:[^ \t\/"'\'']*@/)) {
-        m = substr(rest, RSTART, RLENGTH)
-        scheme_end = index(m, "://") + 3
-        colon = index(substr(m, scheme_end), ":") + scheme_end - 1
-        out = out substr(rest, 1, RSTART - 1) substr(m, 1, colon) "[REDACTED]@"
+      while (match(rest, /[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+/)) {
+        h = substr(rest, RSTART, RLENGTH)
+        out = out substr(rest, 1, RSTART - 1) (is_ipv4(h) ? h : "[REDACTED]")
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      return out rest
+    }
+
+    # In scheme://user:pass@host:port/path mask the user, the password and the host
+    # name. Hosts without a dot (e.g. mongo, redis, sharelatex) are kept.
+    function redact_urls(s,    out, rest, scheme, auth, tail, at, end) {
+      out = ""
+      rest = s
+      while (match(rest, /[A-Za-z][A-Za-z0-9+.-]*:\/\//)) {
+        scheme = substr(rest, RSTART, RLENGTH)
+        out = out substr(rest, 1, RSTART - 1) scheme
+        rest = substr(rest, RSTART + RLENGTH)
+        match(rest, /^[^\/ \t"'\''?#]*/)
+        auth = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+        at = 0
+        for (end = length(auth); end > 0; end--) {
+          if (substr(auth, end, 1) == "@") { at = end; break }
+        }
+        if (at > 0) {
+          out = out (substr(auth, 1, at - 1) ~ /:/ ? "[REDACTED]:[REDACTED]@" : "[REDACTED]@")
+          auth = substr(auth, at + 1)
+        }
+        out = out redact_hostnames(auth)
+      }
+      return out rest
+    }
+
+    # Mask e-mail addresses
+    function redact_emails(s,    out, rest) {
+      out = ""
+      rest = s
+      while (match(rest, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/)) {
+        out = out substr(rest, 1, RSTART - 1) "[REDACTED]"
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      return out rest
+    }
+
+    # Mask IPv4 addresses, except loopback and 0.0.0.0 which are useful for support
+    function redact_ips(s,    out, rest, ip, before, after, n, o, ok, i) {
+      out = ""
+      rest = s
+      while (match(rest, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        ip = substr(rest, RSTART, RLENGTH)
+        before = substr(rest, RSTART - 1, RSTART > 1 ? 1 : 0)
+        after = substr(rest, RSTART + RLENGTH, 1)
+        ok = (before !~ /[0-9.]/ && after !~ /[0-9]/ && !(after == "." && substr(rest, RSTART + RLENGTH + 1, 1) ~ /[0-9]/))
+        n = split(ip, o, ".")
+        for (i = 1; i <= n; i++) if (o[i] + 0 > 255) ok = 0
+        if (ip ~ /^127\./ || ip == "0.0.0.0") ok = 0
+        out = out substr(rest, 1, RSTART - 1) (ok ? "[REDACTED]" : ip)
         rest = substr(rest, RSTART + RLENGTH)
       }
       return out rest
@@ -704,7 +779,9 @@ function redact_stream() {
       while (match(rest, /[A-Za-z0-9+\/=_-]+/)) {
         t = substr(rest, RSTART, RLENGTH)
         before = out substr(rest, 1, RSTART - 1)
-        if ((RLENGTH >= 32 && t ~ /^[0-9A-Fa-f]+$/ && before !~ /sha256:$/) \
+        if (t ~ /^\// || before ~ /:\/\/[^ \t]*$/) {
+          # absolute path or part of a URL
+        } else if ((RLENGTH >= 32 && t ~ /^[0-9A-Fa-f]+$/ && before !~ /sha256:$/) \
             || (RLENGTH >= 40 && t ~ /[A-Z]/ && t ~ /[a-z]/ && t ~ /[0-9]/ && t !~ /\/\//)) {
           t = "[REDACTED]"
         }
@@ -722,10 +799,12 @@ function redact_stream() {
       pending_prefix = ""
       flow_depth = 0
       yaml_quote = ""
+      yaml_ml_quote = ""
     }
 
     {
       line = $0
+      ml_text = 0
       flow_continuation = flow_depth > 0
       if (flow_continuation) {
         line = redact_yaml_flow(line)
@@ -770,12 +849,19 @@ function redact_stream() {
         pending_prefix = ""
       }
 
+      # Continuation of a quoted YAML scalar that spans several lines: plain text,
+      # so { and [ in it (e.g. JSON in a single-quoted string) are not collections
+      if (format == "yaml" && yaml_ml_quote != "") {
+        ml_text = 1
+        if (closing_quote(line, yaml_ml_quote, 1) > 0) yaml_ml_quote = ""
+      }
+
       literal_content = literal_indent >= 0 && (line ~ /^[ \t]*$/ || indent_of(line) > literal_indent)
       if (!literal_content) literal_indent = -1
-      if (format == "yaml" && !flow_continuation && !literal_content) line = redact_yaml_flow(line)
+      if (format == "yaml" && !flow_continuation && !literal_content && !ml_text) line = redact_yaml_flow(line)
 
       # KEY=value, export KEY=value, # KEY=value, - KEY=value, KEY: value
-      if (match(line, /^[ \t]*(#[ \t]*)?(export[ \t]+)?(-[ \t]+)?["'\'']?[A-Za-z_][A-Za-z0-9_.-]*["'\'']?[ \t]*(=|:[ \t]|:$)/)) {
+      if (!ml_text && match(line, /^[ \t]*(#[ \t]*)?(export[ \t]+)?(-[ \t]+)?["'\'']?[A-Za-z_][A-Za-z0-9_.-]*["'\'']?[ \t]*(=|:[ \t]|:$)/)) {
         prefix = substr(line, 1, RLENGTH)
         value = substr(line, RLENGTH + 1)
         key = prefix
@@ -814,13 +900,23 @@ function redact_stream() {
           print prefix (prefix ~ /:[ \t]*$/ && prefix !~ /[ \t]$/ ? " " : "") "[REDACTED]"
           next
         }
+        if (format == "yaml" && prefix ~ /:[ \t]*$/) yaml_ml_quote = open_quote(v)
       } else {
         prefix = ""
+        key = ""
         value = line
+        if (format == "yaml" && !ml_text && line ~ /^[ \t]*-[ \t]+["'\'']/) {
+          v = line
+          sub(/^[ \t]*-[ \t]+/, "", v)
+          yaml_ml_quote = open_quote(v)
+        }
       }
 
       value = redact_pem(value)
-      value = redact_url_credentials(value)
+      value = redact_urls(value)
+      value = redact_emails(value)
+      value = redact_ips(value)
+      if (toupper(key) ~ /(HOST|HOSTNAME|DOMAIN|DOMAINS)$/) value = redact_hostnames(value)
       value = redact_long_tokens(value)
       print prefix value
     }

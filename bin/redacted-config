@@ -232,6 +232,7 @@ function write_report() {
     echo "Toolkit commit: $(git -C "$TOOLKIT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
     echo ""
     echo "Values that looked sensitive were replaced with [REDACTED]."
+    echo "This includes usernames, domain names, IPv4 addresses and e-mail addresses."
     echo "Empty values were left as-is."
     echo "Non-empty YAML flow collections were redacted in full."
     echo "Raw nginx configuration was excluded because it cannot be reliably redacted."
