@@ -237,6 +237,9 @@ function write_report() {
     echo "Non-empty YAML flow collections were redacted in full."
     echo "Raw nginx configuration was excluded because it cannot be reliably redacted."
     echo ""
+    echo "Redaction is based on known patterns. If your configuration defines"
+    echo "non-standard environment variables, check this bundle for secrets before sharing it."
+    echo ""
     echo "Included files (number of redacted values):"
     for entry in "${INCLUDED_FILES[@]+"${INCLUDED_FILES[@]}"}"; do
       target=${entry%%|*}
@@ -336,6 +339,9 @@ function __main__() {
     echo "Redacted configuration written to: $OUTPUT_PATH"
     echo ""
     echo "Please review its contents before sharing it with Overleaf Support."
+    echo "If your configuration defines non-standard environment variables (custom names"
+    echo "that do not follow the usual Overleaf naming), check the resulting file for"
+    echo "secrets: values are only redacted when they match known patterns."
     echo "See REDACTION_REPORT.txt in the bundle for a summary."
 }
 

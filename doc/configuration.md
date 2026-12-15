@@ -74,7 +74,7 @@ Some files are excluded entirely rather than redacted:
 - TLS certificates and private keys. Only a description of them is included (`nginx/certs.txt`).
 - Raw nginx configuration, because nginx directives can contain credentials that cannot be reliably identified by these patterns.
 
-The redaction is based on known patterns, so please review the bundle before sending it.
+The redaction is based on known patterns, so please review the bundle before sending it. In particular, if you have defined non-standard environment variables in your configuration (for example custom settings with names that do not look sensitive), check the content of the resulting files for secrets.
 
 
 ## The `overleaf.rc` File
