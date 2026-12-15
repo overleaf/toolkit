@@ -567,3 +567,366 @@ check_selinux_rules() {
 
   return 0
 }
+
+# Redact known sensitive values from configuration read on stdin.
+# Works on env files (overleaf.rc, variables.env); pass "yaml" for YAML.
+# Non-empty YAML flow collections are masked entirely. Rules:
+#   - values of keys whose name looks sensitive (password, secret, token, ...)
+#     are masked entirely, unless the key holds a path or the value is a boolean
+#   - PEM blocks are masked, wherever they appear
+#   - credentials in URLs (scheme://user:pass@host) are masked
+#   - long base64/hex strings are masked
+# Masked values are replaced with [REDACTED]; empty values are left as-is so
+# it is still possible to tell whether a setting is set.
+function redact_stream() {
+  LC_ALL=C awk -v format="${1:-text}" '
+    function is_sensitive_key(key,    k) {
+      k = toupper(key)
+      if (k ~ /(_PATH|_PATHS|_FILE|_DIR|_ENABLED)$/) return 0
+      if (k ~ /_(USER|USERNAME)$/) return 1
+      if (k ~ /PASS|SECRET|TOKEN|PRIVATE|CREDENTIAL|COOKIE|SIGNATURE|ACCESS_KEY|API_KEY/) return 1
+      if (k ~ /(^|_)KEY(_|$)/ || k == "KEY") return 1
+      return 0
+    }
+
+    # The quote character if s starts a quoted scalar that is not closed on this line
+    function open_quote(s,    q) {
+      q = substr(s, 1, 1)
+      if ((q == "\"" || q == "'\''") && closing_quote(s, q, 2) == 0) return q
+      return ""
+    }
+
+    function indent_of(s) {
+      match(s, /^[ \t]*/)
+      return RLENGTH
+    }
+
+    function closing_quote(s, q, start,    i, c) {
+      for (i = start; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q == "\"" && c == "\\") {
+          i++
+        } else if (c == q) {
+          if (format == "yaml" && q == "'\''" && substr(s, i + 1, 1) == q) {
+            i++
+          } else {
+            return i
+          }
+        }
+      }
+      return 0
+    }
+
+    # A { or [ only opens a YAML flow collection at the start of a value: at the
+    # start of the line, or after "key:", "- " or "? ", and after whitespace.
+    # Anywhere else it is plain text, e.g. ${OVERLEAF_DATA_PATH} or (uid={{username}}).
+    function starts_flow(s, i,    pre) {
+      if (i == 1) return 1
+      if (substr(s, i - 1, 1) !~ /[ \t]/) return 0
+      pre = substr(s, 1, i - 1)
+      sub(/[ \t]+$/, "", pre)
+      return pre == "" || pre ~ /(^|[ \t])[-?]$/ || pre ~ /:$/
+    }
+
+    # Mask whole flow collections rather than guessing at their nested keys.
+    function redact_yaml_flow(s,    out, i, c, pair, empty) {
+      out = ""
+      if (flow_depth == 0) yaml_quote = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (yaml_quote != "") {
+          if (yaml_quote == "\"" && c == "\\") {
+            if (flow_depth == 0) out = out c substr(s, i + 1, 1)
+            i++
+            continue
+          }
+          if (c == yaml_quote) {
+            if (c == "'\''" && substr(s, i + 1, 1) == c) {
+              if (flow_depth == 0) out = out c c
+              i++
+              continue
+            }
+            yaml_quote = ""
+          }
+          if (flow_depth == 0) out = out c
+          continue
+        }
+        if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) {
+          if (flow_depth == 0) out = out substr(s, i)
+          break
+        }
+        if (c == "\"" || c == "'\''") {
+          yaml_quote = c
+          if (flow_depth == 0) out = out c
+        } else if ((c == "{" || c == "[") && (flow_depth > 0 || starts_flow(s, i))) {
+          if (flow_depth == 0) {
+            empty = substr(s, i)
+            if (match(empty, /^(\{[ \t]*\}|\[[ \t]*\])/)) {
+              out = out substr(empty, 1, RLENGTH)
+              i += RLENGTH - 1
+              continue
+            }
+            out = out "[REDACTED]"
+          }
+          flow_stack = flow_stack c
+          flow_depth++
+        } else if (flow_depth > 0 && (c == "}" || c == "]")) {
+          pair = substr(flow_stack, flow_depth, 1) c
+          if (pair != "{}" && pair != "[]") {
+            print "ERROR: mismatched YAML flow collection while redacting" > "/dev/stderr"
+            exit 1
+          }
+          flow_depth--
+          flow_stack = substr(flow_stack, 1, flow_depth)
+        } else if (flow_depth == 0) {
+          out = out c
+        }
+      }
+      return out
+    }
+
+    # Mask PEM blocks. Sets in_pem when a block is still open at end of line.
+    function redact_pem(s,    out, rest, p) {
+      out = ""
+      rest = s
+      while ((p = index(rest, "-----BEGIN ")) > 0) {
+        out = out substr(rest, 1, p - 1) "[REDACTED]"
+        rest = substr(rest, p + 11)
+        if (match(rest, /-----END [^-]*-----/)) {
+          rest = substr(rest, RSTART + RLENGTH)
+        } else {
+          in_pem = 1
+          return out
+        }
+      }
+      return out rest
+    }
+
+    function is_ipv4(h) {
+      return h ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/
+    }
+
+    # Mask dotted host names (not IP addresses, which have their own rule)
+    function redact_hostnames(s,    out, rest, h) {
+      out = ""
+      rest = s
+      while (match(rest, /[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+/)) {
+        h = substr(rest, RSTART, RLENGTH)
+        out = out substr(rest, 1, RSTART - 1) (is_ipv4(h) ? h : "[REDACTED]")
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      return out rest
+    }
+
+    # In scheme://user:pass@host:port/path mask the user, the password and the host
+    # name. Hosts without a dot (e.g. mongo, redis, sharelatex) are kept.
+    function redact_urls(s,    out, rest, scheme, auth, tail, at, end) {
+      out = ""
+      rest = s
+      while (match(rest, /[A-Za-z][A-Za-z0-9+.-]*:\/\//)) {
+        scheme = substr(rest, RSTART, RLENGTH)
+        out = out substr(rest, 1, RSTART - 1) scheme
+        rest = substr(rest, RSTART + RLENGTH)
+        match(rest, /^[^\/ \t"'\''?#]*/)
+        auth = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+        at = 0
+        for (end = length(auth); end > 0; end--) {
+          if (substr(auth, end, 1) == "@") { at = end; break }
+        }
+        if (at > 0) {
+          out = out (substr(auth, 1, at - 1) ~ /:/ ? "[REDACTED]:[REDACTED]@" : "[REDACTED]@")
+          auth = substr(auth, at + 1)
+        }
+        out = out redact_hostnames(auth)
+      }
+      return out rest
+    }
+
+    # Mask e-mail addresses
+    function redact_emails(s,    out, rest) {
+      out = ""
+      rest = s
+      while (match(rest, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/)) {
+        out = out substr(rest, 1, RSTART - 1) "[REDACTED]"
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      return out rest
+    }
+
+    # Mask IPv4 addresses, except loopback and 0.0.0.0 which are useful for support
+    function redact_ips(s,    out, rest, ip, before, after, n, o, ok, i) {
+      out = ""
+      rest = s
+      while (match(rest, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        ip = substr(rest, RSTART, RLENGTH)
+        before = substr(rest, RSTART - 1, RSTART > 1 ? 1 : 0)
+        after = substr(rest, RSTART + RLENGTH, 1)
+        ok = (before !~ /[0-9.]/ && after !~ /[0-9]/ && !(after == "." && substr(rest, RSTART + RLENGTH + 1, 1) ~ /[0-9]/))
+        n = split(ip, o, ".")
+        for (i = 1; i <= n; i++) if (o[i] + 0 > 255) ok = 0
+        if (ip ~ /^127\./ || ip == "0.0.0.0") ok = 0
+        out = out substr(rest, 1, RSTART - 1) (ok ? "[REDACTED]" : ip)
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      return out rest
+    }
+
+    # Mask long base64 (>= 40 chars, mixed case and digits) and hex (>= 32 chars) strings.
+    function redact_long_tokens(s,    out, rest, t, before) {
+      out = ""
+      rest = s
+      while (match(rest, /[A-Za-z0-9+\/=_-]+/)) {
+        t = substr(rest, RSTART, RLENGTH)
+        before = out substr(rest, 1, RSTART - 1)
+        if (t ~ /^\// || before ~ /:\/\/[^ \t]*$/) {
+          # absolute path or part of a URL
+        } else if ((RLENGTH >= 32 && t ~ /^[0-9A-Fa-f]+$/ && before !~ /sha256:$/) \
+            || (RLENGTH >= 40 && t ~ /[A-Z]/ && t ~ /[a-z]/ && t ~ /[0-9]/ && t !~ /\/\//)) {
+          t = "[REDACTED]"
+        }
+        out = before t
+        rest = substr(rest, RSTART + RLENGTH)
+      }
+      return out rest
+    }
+
+    BEGIN {
+      in_pem = 0
+      in_quote = ""
+      block_indent = -1
+      literal_indent = -1
+      pending_prefix = ""
+      flow_depth = 0
+      yaml_quote = ""
+      yaml_ml_quote = ""
+    }
+
+    {
+      line = $0
+      ml_text = 0
+      flow_continuation = flow_depth > 0
+      if (flow_continuation) {
+        line = redact_yaml_flow(line)
+        if (line ~ /^[ \t]*$/) next
+      }
+
+      # Continuation of a multi-line value that is being masked
+      if (in_pem) {
+        if (match(line, /-----END [^-]*-----/)) {
+          in_pem = 0
+          line = substr(line, RSTART + RLENGTH)
+          if (line == "") next
+        } else {
+          next
+        }
+      }
+      if (in_quote != "") {
+        if (closing_quote(line, in_quote, 1) > 0) in_quote = ""
+        next
+      }
+      if (block_indent >= 0) {
+        if (line ~ /^[ \t]*$/ || indent_of(line) > block_indent \
+            || (block_sequence && indent_of(line) == block_indent && line ~ /^[ \t]*-([ \t]|$)/)) {
+          if (block_nested && !flow_continuation) redact_yaml_flow(line)
+          next
+        }
+        block_indent = -1
+      }
+      if (pending_prefix != "") {
+        if (line ~ /^[ \t]*(#.*)?$/) next
+        if (indent_of(line) > pending_indent \
+            || (pending_sequence && indent_of(line) == pending_indent && line ~ /^[ \t]*-([ \t]|$)/)) {
+          print pending_prefix (pending_prefix ~ /[ \t]$/ ? "" : " ") "[REDACTED]"
+          block_indent = pending_indent
+          block_sequence = pending_sequence
+          block_nested = 1
+          pending_prefix = ""
+          redact_yaml_flow(line)
+          next
+        }
+        print pending_prefix pending_value
+        pending_prefix = ""
+      }
+
+      # Continuation of a quoted YAML scalar that spans several lines: plain text,
+      # so { and [ in it (e.g. JSON in a single-quoted string) are not collections
+      if (format == "yaml" && yaml_ml_quote != "") {
+        ml_text = 1
+        if (closing_quote(line, yaml_ml_quote, 1) > 0) yaml_ml_quote = ""
+      }
+
+      literal_content = literal_indent >= 0 && (line ~ /^[ \t]*$/ || indent_of(line) > literal_indent)
+      if (!literal_content) literal_indent = -1
+      if (format == "yaml" && !flow_continuation && !literal_content && !ml_text) line = redact_yaml_flow(line)
+
+      # KEY=value, export KEY=value, # KEY=value, - KEY=value, KEY: value
+      if (!ml_text && match(line, /^[ \t]*(#[ \t]*)?(export[ \t]+)?(-[ \t]+)?["'\'']?[A-Za-z_][A-Za-z0-9_.-]*["'\'']?[ \t]*(=|:[ \t]|:$)/)) {
+        prefix = substr(line, 1, RLENGTH)
+        value = substr(line, RLENGTH + 1)
+        key = prefix
+        sub(/^[ \t]*(#[ \t]*)?(export[ \t]+)?(-[ \t]+)?["'\'']?/, "", key)
+        sub(/["'\'']?[ \t]*(=|:[ \t]|:)$/, "", key)
+        v = value
+        sub(/^[ \t]+/, "", v)
+        sub(/[ \t]+$/, "", v)
+
+        if (format == "yaml" && v ~ /^[|>][-+0-9]*([ \t]+#.*)?$/) {
+          literal_indent = indent_of(line)
+        }
+
+        if (format == "yaml" && prefix ~ /:[ \t]*$/ && is_sensitive_key(key) \
+            && (v == "" || v ~ /^#/)) {
+          pending_prefix = prefix
+          pending_value = v ~ /^#/ ? "[REDACTED]" : value
+          pending_indent = indent_of(line)
+          pending_sequence = prefix !~ /^[ \t]*-/
+          next
+        }
+
+        if (is_sensitive_key(key) && v != "" && v != "\"\"" && v != "'\'''\''" \
+            && tolower(v) !~ /^["'\'']?(true|false)["'\'']?$/) {
+          if (format == "yaml" && prefix ~ /:[ \t]*$/) {
+            block_indent = indent_of(line)
+            block_sequence = 0
+            block_nested = 0
+          }
+          q = substr(v, 1, 1)
+          if ((q == "\"" || q == "'\''") && closing_quote(v, q, 2) == 0) {
+            in_quote = q
+          } else if (index(v, "-----BEGIN ") > 0 && v !~ /-----END [^-]*-----/) {
+            in_pem = 1
+          }
+          print prefix (prefix ~ /:[ \t]*$/ && prefix !~ /[ \t]$/ ? " " : "") "[REDACTED]"
+          next
+        }
+        if (format == "yaml" && prefix ~ /:[ \t]*$/) yaml_ml_quote = open_quote(v)
+      } else {
+        prefix = ""
+        key = ""
+        value = line
+        if (format == "yaml" && !ml_text && line ~ /^[ \t]*-[ \t]+["'\'']/) {
+          v = line
+          sub(/^[ \t]*-[ \t]+/, "", v)
+          yaml_ml_quote = open_quote(v)
+        }
+      }
+
+      value = redact_pem(value)
+      value = redact_urls(value)
+      value = redact_emails(value)
+      value = redact_ips(value)
+      if (toupper(key) ~ /(HOST|HOSTNAME|DOMAIN|DOMAINS)$/) value = redact_hostnames(value)
+      value = redact_long_tokens(value)
+      print prefix value
+    }
+
+    END {
+      if (pending_prefix != "") print pending_prefix pending_value
+      if (flow_depth > 0) {
+        print "ERROR: unterminated YAML flow collection while redacting" > "/dev/stderr"
+        exit 1
+      }
+    }
+  '
+}
