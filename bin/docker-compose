@@ -95,12 +95,20 @@ function set_base_vars() {
     HAS_WEB_API=true
   fi
 
+  GIT_BRIDGE_PORT=8000
+  if [[ $IMAGE_VERSION_MAJOR -gt 6 ]]; then
+    GIT_BRIDGE_PORT=8001
+  elif [[ $IMAGE_VERSION_MAJOR == 6 && $IMAGE_VERSION_MINOR -ge 4 ]]; then
+    GIT_BRIDGE_PORT=8001
+  fi
+
   OVERLEAF_IN_CONTAINER_DATA_PATH=/var/lib/overleaf
   if [[ "$IMAGE_VERSION_MAJOR" -lt 5 ]]; then
     OVERLEAF_IN_CONTAINER_DATA_PATH=/var/lib/sharelatex
   fi
 
   export GIT_BRIDGE_ENABLED
+  export GIT_BRIDGE_PORT
   export MONGO_URL
   export REDIS_HOST
   export REDIS_PORT

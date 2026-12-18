@@ -12,7 +12,7 @@ services:
         environment:
           GIT_BRIDGE_ENABLED: "${GIT_BRIDGE_ENABLED}"
           GIT_BRIDGE_HOST: "git-bridge"
-          GIT_BRIDGE_PORT: "8000"
+          GIT_BRIDGE_PORT: "${GIT_BRIDGE_PORT:-8000}"
           REDIS_HOST: "${REDIS_HOST}"
           REDIS_PORT: "${REDIS_PORT}"
           V1_HISTORY_URL: "http://sharelatex:3100/api"
