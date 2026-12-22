@@ -95,12 +95,22 @@ function set_base_vars() {
     HAS_WEB_API=true
   fi
 
+  # Git over HTTP stays on 8000. From 6.4 the git-bridge internal API
+  # (postback, /api, /metrics, /diags) moved to a separate internal port.
+  GIT_BRIDGE_PORT=8000
+  GIT_BRIDGE_INTERNAL_PORT=8000
+  if [[ $IMAGE_VERSION_MAJOR -gt 6 ]] || [[ $IMAGE_VERSION_MAJOR == 6 && $IMAGE_VERSION_MINOR -ge 4 ]]; then
+    GIT_BRIDGE_INTERNAL_PORT=8001
+  fi
+
   OVERLEAF_IN_CONTAINER_DATA_PATH=/var/lib/overleaf
   if [[ "$IMAGE_VERSION_MAJOR" -lt 5 ]]; then
     OVERLEAF_IN_CONTAINER_DATA_PATH=/var/lib/sharelatex
   fi
 
   export GIT_BRIDGE_ENABLED
+  export GIT_BRIDGE_PORT
+  export GIT_BRIDGE_INTERNAL_PORT
   export MONGO_URL
   export REDIS_HOST
   export REDIS_PORT
