@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-22
+### Added
+- Updated default [`version`](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/version) to `6.4.0`.
+
 ## 2026-12-14
 ### Added
 - New `bin/redacted-config` script, which creates a copy of the configuration with passwords, secrets and private keys redacted, so it can be shared with Overleaf Support. See [Sharing Your Configuration With Support](./doc/configuration.md#sharing-your-configuration-with-support).

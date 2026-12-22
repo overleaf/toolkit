@@ -228,13 +228,17 @@ function read_configuration() {
 
 # Returns 0 if podman runtime is available (podman binary or docker shim)
 is_podman() {
-  command -v podman &>/dev/null && return 0
+  # Without a podman binary, the runtime cannot be Podman.
+  command -v podman &>/dev/null || return 1
 
+  # A podman binary may sit on PATH next to a Docker runtime, so if a docker
+  # CLI is present, trust what it actually talks to.
   if command -v docker &>/dev/null; then
-    docker version 2>/dev/null | grep -qi podman && return 0
+    docker version 2>/dev/null | grep -qi podman
+    return
   fi
 
-  return 1
+  return 0
 }
 
 # Check for quay.io login credentials.
