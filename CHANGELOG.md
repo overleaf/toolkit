@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-23
+## 2026-12-24
 ### Added
 - Updated default [`version`](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/version) to `6.4.2`.
 
