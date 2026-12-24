@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-23
+### Added
+- Updated default [`version`](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/version) to `6.4.2`.
+
 ## 2026-12-22
 ### Added
 - Updated default [`version`](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/version) to `6.4.1`.
